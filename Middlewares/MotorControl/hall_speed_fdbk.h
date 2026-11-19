@@ -18,6 +18,18 @@ void     HALL_Init(void);                 /* 含种子读取 + 经 mc_services �
 uint8_t  HALL_GetHallStatus(void);
 void     HALL_RegisterOnEdge(HallEdgeCallback_t cb);
 
+/* 霍尔信号是否可信：去抖通过后仍为 000/111 的连续确认次数未达阈值。
+ * 本模块只提供信号质量数据，不置故障；MC_Fault 在 1ms 节拍经此接口判定
+ * HALL_INVALID（与 HALL_TIMEOUT 同向：fault 拉数据，hall 不反向依赖 fault）。
+ * 任意合法读(1~6)即时清零计数。ISR 写、主循环读，单字节原子。
+ *
+ * 采样语义（重要）：本接口是"电平"而非"事件"。连续 N 次非法后，若在下一次
+ * 1ms 采样前就读到合法态，计数归零，该次确认不会上报——等价于要求
+ * "连续 N 次非法 且 持续到下一个 1ms tick"。
+ * 实际只能滤掉 sub-ms 毛刺：正常旋转时 60° 边沿间隔 >1ms（4000rpm@p=2
+ * 约 1.25ms），而真卡死(000/111)没有合法读，计数停在 N，轮询必然抓到。 */
+bool     HALL_IsSignalValid(void);
+
 /* ============ 方向 / Hall 转子位置（电角度） ============ */
 
 /* Hall 非法态(000/111)对应的角度哨兵值 */

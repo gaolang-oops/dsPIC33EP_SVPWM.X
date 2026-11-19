@@ -15,17 +15,19 @@
  *   - 通过观察者回调 HALL_RegisterOnEdge() 向上层(drive)通知 Hall 跳变
  *   - 由相邻 Hall 跳变判别实测方向（仅供监督/诊断）
  *   - 参考方向由控制层经 HALL_SetDirection() 锁存，决定 step 符号与进入角查表
+ *   - 非法态(000/111)连续确认计数，经 HALL_IsSignalValid() 上抛"信号是否可信"；
+ *     本模块只测量、不置故障（策略归属 MC_Fault），也不反向依赖故障模块
  *   - 种子初始化，避免冷启动 hall_status=0
  *
  * 依赖方向：hall_speed_fdbk -> mc_services -> bsp_ICx
  * 反向控制：drive 层(rotor_angle) 在 init 时注册回调，本模块不知道 drive 是谁（DIP）。
+ * 调试：HALL_TIMING_DEBUG（默认 0）可在 ISR 内翻转 LED1 测耗时，产品构建必须关闭。
  */
 
 #include "hall_speed_fdbk.h"
 #include "brad16.h"
 #include "motor_params.h"   /* MOTOR_POLE_PAIRS / MOTOR_MAX_MECH_RPM */
 #include "mc_services.h"
-#include "MC_Fault.h"
 #include "../../user_manager.h"
 #include <stdbool.h>
 #include <stdlib.h>
@@ -36,8 +38,11 @@
  *
  * 注意：LED_On/Off 是函数调用，开销会污染微秒级测量；这里直接写
  * LATEbit，只有一条位写指令。测量完成后把 HALL_TIMING_DEBUG 改为 0。
+ *
+ * 产品构建必须保持 0：RE13=LED1 同时被 test.c 基准测试/其它调试观测点共用，
+ * 开启期间每个被接受的 Hall 沿都会驱动 LED1，不要与那些调试版本同时使用。
  */
-#define HALL_TIMING_DEBUG             1
+#define HALL_TIMING_DEBUG             0
 
 #if HALL_TIMING_DEBUG
 #define HALL_TIMING_BEGIN()   (_LATE13 = 0)   /* LED1 亮，低脉冲起点 */
@@ -63,14 +68,21 @@ static const uint16_t s_hall_angle_fwd[8] = MOTOR_HALL_ANGLE_FWD_INIT(HALL_ANGLE
 static const uint16_t s_hall_angle_rev[8] = MOTOR_HALL_ANGLE_REV_INIT(HALL_ANGLE_INVALID);
 
 /* ---- 霍尔非法状态确认参数(对齐 ST bSpeedErrorNumber 连续确认模式) ----
- * 去抖通过后仍为 000/111 视为一次"非法事件",连续 N 次才报 HALL_INVALID 故障。
- * 抗 Hall 跳变瞬间霍尔线瞬态噪声产生的短促 0/7;任何合法(1~6)去抖读即重置计数。 */
+ * 去抖通过后仍为 000/111 视为一次"非法事件",连续 N 次才判定信号不可信。
+ * 抗 Hall 跳变瞬间霍尔线瞬态噪声产生的短促 0/7;任何合法(1~6)去抖读即重置计数。
+ *
+ * 本模块只负责"测量信号是否可信"(HALL_IsSignalValid),不直接置故障:
+ * 是否置 HALL_INVALID 由 MC_Fault 在 1ms 节拍决定(策略归属上层)。 */
 #define HALL_INVALID_CONFIRM_N   3U
 
 /*
  * hall_status bit 布局: bit2=U(IC1), bit1=V(IC2), bit0=W(IC3)
  */
 static volatile uint8_t hall_status;
+
+/* 非法态(000/111)连续确认计数：仅 Hall ISR 写，饱和于 HALL_INVALID_CONFIRM_N。
+ * 消费方: MC_Fault 经 HALL_IsSignalValid() 在 1ms 节拍读取。 */
+static volatile uint8_t s_invalid_count = 0u;
 
 /* 实测方向：由 HALL_UpdateDirection 在每次合法 Hall 跳变后更新，仅用于监督/诊断。 */
 static volatile HALL_Dir_e s_dir_meas = HALL_DIR_FWD;
@@ -165,12 +177,6 @@ static void HALL_OnIsr(uint8_t ch, uint16_t cap, uint8_t ovf);
  */
 static bool HALL_UpdateInputState(void)
 {
-    /* 霍尔非法状态(000/111)连续确认计数器。仅本函数访问(运行期经 HALL_OnIsr(IC ISR
-     * 优先级7)进入);volatile 保持与模块内 hall_status/s_last_edge_tick_ms 的 ISR 状态
-     * 约定一致。
-     * 000/111 非法态,ISR 内连续确认，达 N 置 HALL_INVALID 故障,合法读重置。 */
-    static volatile uint8_t s_invalid_count = 0;
-
     /* L1: 连续 3 次读一致才接受（防御窄毛刺） */
     uint8_t s0 = 0, s1 = 0, s2 = 0;
     s0 = MC_Hall_ReadStatus();
@@ -183,19 +189,20 @@ static bool HALL_UpdateInputState(void)
     /* L0: 非法态由角度表定义(120° 安装为 000/111,60° 安装为 010/101,
      * 由 motor_params.h 的 MOTOR_HALL_ANGLE_FWD_INIT 决定),不在此硬编码。
      * 去抖通过后仍非法说明三线确定卡死(供电丢失/断线),但 Hall 跳变瞬间
-     * 霍尔线可能有亚微秒毛刺产生短促非法态,故连续 N 次确认才报故障。 */
+     * 霍尔线可能有亚微秒毛刺产生短促非法态,故连续 N 次确认才判"信号不可信"。
+     * 这里只计数、不置故障:策略由 MC_Fault 在 1ms 节拍决定(HALL_IsSignalValid)。 */
     if (s_hall_angle_fwd[s0] == HALL_ANGLE_INVALID)
     {
-        /* 递增与触发在 count 达 N 的同一拍发生;
-         * 不能用 if-else——互斥分支会把触发推迟到第 N+1 拍(off-by-one)。
-         * 饱和后不再递增/重复置标志,避免 ISR 热路径冗余。 */
+        /* 计数饱和后不再递增,避免 ISR 热路径冗余;
+         * 饱和值即"已确认",HALL_IsSignalValid 据此返回 false。 */
         if (s_invalid_count < HALL_INVALID_CONFIRM_N) {
-            if (++s_invalid_count == HALL_INVALID_CONFIRM_N)
-                MC_SetFault(MC_FAULT_HALL_INVALID);   /* ISR 内原子置标志,FAULT 态接管关断 */
+            s_invalid_count++;
         }
         return false; /* 非法 -> 丢弃，保持上次有效值 */
     }
-    /* 合法(1~6)去抖读 -> 重置非法计数器(瞬态噪声自愈) */
+    /* 合法(1~6)去抖读 -> 重置非法计数器(瞬态噪声自愈)。
+     * 注意：若上一拍刚从 2→3 确认，此处会清零；只能吞掉"确认后 <1ms
+     * 又恢复合法"的毛刺，语义见 HALL_IsSignalValid 契约。 */
     s_invalid_count = 0;
     /* L2: 值未变化 -> 虚假中断，丢弃 */
     if (s0 == hall_status)
@@ -223,6 +230,9 @@ static void HALL_ResetDt(void) {
 }
 
 void HALL_Init(void) {
+    /* 每次 Init 从干净态开始：上次运行的非法确认计数不得带入本次上电。 */
+    s_invalid_count = 0u;
+
     /* 种子初始化：上电后主动读一次 Hall。
      * 若电机静止则无 Hall 跳变沿 -> 无中断 -> hall_status 恒为 0(非法)，
      * 会导致启动时位置/方向基准缺失而无法启动。
@@ -241,6 +251,15 @@ void HALL_Init(void) {
 
 uint8_t HALL_GetHallStatus(void) {
     return hall_status;   /* volatile uint8_t 读取原子 */
+}
+
+bool HALL_IsSignalValid(void) {
+    /* 非法态(000/111)确认次数未达阈值 = 信号可信。
+     * 只提供"数据",不决定处置方式：置故障由 MC_Fault 在 1ms 节拍负责。
+     * 单字节读写原子，主循环读 / ISR 写无需临界区。
+     * 电平语义：确认后若在下一采样点前恢复合法读，计数已清零、本轮不上报。
+     * 只吞 sub-ms 毛刺；真卡死无合法读，count 保持 N，必被抓到。 */
+    return (s_invalid_count < HALL_INVALID_CONFIRM_N);
 }
 
 void HALL_RegisterOnEdge(HallEdgeCallback_t cb) {

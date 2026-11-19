@@ -191,10 +191,13 @@ void Motor_Tick(void) {
      * 与瞬时过流(短路)互补：堵转电流可能不超瞬时阈值却持续发热。 */
     MC_Fault_CheckOverload();
 
-    /* L2 慢保护：霍尔信号丢失检查（1ms 节拍，仅 RUNNING 态生效）。
-     * 运行中距上次合法 Hall 边沿超 HALL_TIMEOUT_MS 置 HALL_TIMEOUT。
-     * hall_age 经 HALL_MsSinceLastEdge() 传入,避免 MC_Fault 反向依赖 hall 模块[fault读hall模块]。 */
-    MC_Fault_CheckHall(HALL_MsSinceLastEdge(), s_motor_state == MOTOR_STATE_RUNNING);
+    /* L2 慢保护：霍尔检查（1ms 节拍）。
+     * 判定细节与数据源封装在 MC_Fault 内，本层只给出"何时检查"的状态依据：
+     * HALL_INVALID 每拍无条件；HALL_TIMEOUT 仅在 RUNNING（其余状态无边沿属正常）。 */
+    MC_Fault_CheckHallInvalid();
+    if (s_motor_state == MOTOR_STATE_RUNNING) {
+        MC_Fault_CheckHallTimeout();
+    }
 
     /* 一次性命令快照：本拍消费后清零（状态机不写回，重启须显式 START）。 */
     Motor_Cmd_e cmd = s_command;

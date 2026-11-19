@@ -117,14 +117,25 @@ void MC_Fault_CheckVoltage(void);
  */
 void MC_Fault_CheckOverload(void);
 
-/* L2 慢保护:霍尔信号有效性检查(1ms 状态机层调用,非 ISR)。
- * 判定: motor_running 且 hall_age_ms > HALL_TIMEOUT_MS -> HALL_TIMEOUT。
- * hall_age_ms 由调用方经 HALL_MsSinceLastEdge() 获取后传入,
- * 避免 MC_Fault 反向依赖 hall_speed_fdbk(保持 MC_Fault -> mc_services -> BSP 单向依赖)。
- * 动作: 仅 MC_SetFault;交状态机 FAULT 态接管(ms 级响应,信号丢失是慢过程)。
- * 与 HALL_INVALID(霍尔非法状态 000/111,ISR 内检测)互补:
- *   HALL_INVALID 捕获三线卡死;HALL_TIMEOUT 捕获运行中信号丢失/堵转。 */
-void MC_Fault_CheckHall(uint16_t hall_age_ms, bool motor_running);
+/* L2 慢保护:霍尔非法态检查(1ms 状态机层调用,非 ISR)。
+ * 判定: !HALL_IsSignalValid() -> HALL_INVALID。
+ * 数据源: 本模块直接读取 hall_speed_fdbk 的信号健康度(Hall ISR 只对 000/111
+ *   做连续确认计数,是否置故障由本模块决定),调用方无需传入任何数据。
+ * 不做状态门控: STARTUP/RUNNING 带驱动旋转,READY 缓停后转子可能惰行,
+ *   任何状态都可能出现非法霍尔,故每拍无条件调用。
+ * 动作: 仅 MC_SetFault;交状态机 FAULT 态接管。
+ * 与 HALL_TIMEOUT 互补: 本项捕获三线卡死/断线,后者捕获运行中信号丢失/堵转。
+ * 恢复语义: 不锁存,每拍重判；清故障后若信号仍非法会在 1ms 内重新置位。 */
+void MC_Fault_CheckHallInvalid(void);
+
+/* L2 慢保护:霍尔信号丢失检查(1ms 状态机层调用,非 ISR)。
+ * 判定: HALL_MsSinceLastEdge() > HALL_TIMEOUT_MS -> HALL_TIMEOUT。
+ * 数据源: 本模块直接读取 hall_speed_fdbk 的边沿时戳。
+ * 调用契约: 仅在 MOTOR_STATE_RUNNING 时调用(由 Motor_Tick 在调用点门控)。
+ *   其余状态 Hall 无边沿属正常,不得调用。门控依据是状态机自己的状态,
+ *   属于控制策略,故留在 Motor_Tick,不让 MC_Fault 反向依赖 motor_control。
+ * 动作: 仅 MC_SetFault;交状态机 FAULT 态接管(ms 级响应,信号丢失是慢过程)。 */
+void MC_Fault_CheckHallTimeout(void);
 
 #ifdef __cplusplus
 }

@@ -17,6 +17,7 @@
  */
 
 #include "MC_Fault.h"
+#include "hall_speed_fdbk.h" /* 霍尔健康度/边沿时戳：故障策略直接取数，调用方不再传参 */
 #include "mc_services.h"    /* MC_OC_* 语义接口（封装 raw 换算）/ Ibus mA / 时基 */
 #include <stdlib.h>
 
@@ -30,7 +31,7 @@
  *    代价: 电机实际只能跑到约 2.0A RMS（额定的 ~60%），再大就饱和跳闸；
  *    但短路电流会把采样打饱和并立即触发，短路保护仍然有效。
  *    若日后换更大电流量程的采样链路，按 1.8~2.0× 额定（6.0~6.6A）重新标定。 */
-#define OC_THRESHOLD_MA      2900U     /* 过流阈值 2.9A（受相电流链路 ±3A 满量程限制） */
+#define OC_THRESHOLD_MA      2950U     /* 过流阈值 2.95A（受相电流链路 ±3A 满量程限制） */
 
 /* VBUS 保护阈值（占位，24V 系统，需台架实测调整） */
 #define OV_THRESHOLD_MV      32000U    /* 过压 32V：24V 系统 +33% 裕量（泵升/充电过高） */
@@ -48,7 +49,7 @@
  * 运行中距上次合法 Hall 边沿超过此时长 -> HALL_TIMEOUT。
  * 取值须 > 最低工作转速下的单边沿间隔(含裕量);过小会在强载低速爬行时误报。
  * 参考: ST MCSDK 由最小可靠转速动态派生(兜底 150ms);本项目开环调速暂用固定值。 */
-#define HALL_TIMEOUT_MS         600U    /* 霍尔信号丢失阈值 600ms（占位，按最低转速调） */
+#define HALL_TIMEOUT_MS         1000U    /* 霍尔信号丢失阈值 1000ms（占位，按最低转速调） */
 
 /* ---- 模块状态 ---- */
 static volatile uint16_t  s_fault_flags = 0;
@@ -228,17 +229,38 @@ void MC_Fault_CheckOverload(void)
 }
 
 /*
+ * L2 慢保护：霍尔非法态检查（1ms 状态机层）。
+ * 判定：!HALL_IsSignalValid() -> HALL_INVALID。
+ * 数据源：直接读 hall_speed_fdbk 的信号健康度。Hall ISR 只对 000/111
+ *         连续确认计数（每拍轮询会让计数在"仍是坏信号"期间持续成立），
+ *         是否置故障的策略收敛到本模块，调用方不再传参。
+ * 无状态门控：STARTUP/RUNNING 带驱动旋转，READY 缓停后转子可能惰行，
+ *         任何状态都可能出现非法霍尔，每拍无条件判定。
+ * 采样语义：1ms 电平采样。确认事件若在下一拍前被合法读清零则不上报，
+ *         只影响 sub-ms 毛刺；真卡死时 count 停在 N，每拍重发（见 hall 契约）。
+ * 恢复语义：不锁存，每拍重判。清故障后若信号仍非法，1ms 内会重新置位
+ *         （迁移前 ISR 内一次性置位，计数饱和后清故障会让该保护永久失效）。
+ * 动作：仅 MC_SetFault;交状态机 FAULT 态接管(ms 级响应,信号卡死是慢过程)。
+ */
+void MC_Fault_CheckHallInvalid(void)
+{
+    if (!HALL_IsSignalValid()) {
+        MC_SetFault(MC_FAULT_HALL_INVALID);
+    }
+}
+
+/*
  * L2 慢保护：霍尔信号丢失检查（1ms 状态机层）。
- * 判定：motor_running 且 hall_age_ms > HALL_TIMEOUT_MS -> HALL_TIMEOUT。
- * 数据源：hall_age_ms 由调用方(Motor_Tick)经 HALL_MsSinceLastEdge() 传入,
- *        这样的话，本模块就不用关心hall的情况，即不直接hall_speed_fdbk(保持 MC_Fault -> mc_services -> BSP 单向)。
- * 仅 RUNNING 态生效：BOOTSTRAP/CHARGING 电机尚未运转、STOPPED 无输出,
- *        这些态下hall无边沿属正常。(形参motor_running 由调用方按状态机判定)。
+ * 判定：HALL_MsSinceLastEdge() > HALL_TIMEOUT_MS -> HALL_TIMEOUT。
+ * 调用契约：仅 MOTOR_STATE_RUNNING 时由调用点门控后调用（见 Motor_Tick）。
+ *         其余状态 Hall 无边沿属正常；门控依据是状态机自己的状态，
+ *         留在 Motor_Tick，避免 MC_Fault 反向依赖 motor_control。
+ * 数据源：直接读 hall_speed_fdbk 的边沿时戳，调用方不再传参。
  * 动作：仅 MC_SetFault;交状态机 FAULT 态接管(ms 级响应,信号丢失是慢过程)。
  */
-void MC_Fault_CheckHall(uint16_t hall_age_ms, bool motor_running)
+void MC_Fault_CheckHallTimeout(void)
 {
-    if (motor_running && hall_age_ms > HALL_TIMEOUT_MS) {
+    if (HALL_MsSinceLastEdge() > HALL_TIMEOUT_MS) {
         MC_SetFault(MC_FAULT_HALL_TIMEOUT);
     }
 }
