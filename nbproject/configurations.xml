@@ -110,6 +110,8 @@
         <itemPath>Middlewares/MotorControl/spwm.c</itemPath>
         <itemPath>Middlewares/MotorControl/rotor_angle.h</itemPath>
         <itemPath>Middlewares/MotorControl/rotor_angle.c</itemPath>
+        <itemPath>Middlewares/MotorControl/brad16.h</itemPath>
+        <itemPath>Middlewares/MotorControl/motor_params.h</itemPath>
       </logicalFolder>
     </logicalFolder>
     <logicalFolder name="ExternalFiles" displayName="重要文件" projectFiles="true">

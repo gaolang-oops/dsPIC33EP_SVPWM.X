@@ -114,7 +114,7 @@ uint16_t HALL_MsSinceLastEdge(void);
  * 之后通常紧跟 HALL_SeedDt() 播种。 */
 void HALL_ResetForStart(void);
 
-/* TODO: 极对数 POLE_PAIR_NUM 须在实现 GetSpeedRpm 前定义 */
+/* 极对数已定义于 motor_params.h 的 MOTOR_POLE_PAIRS；GetSpeedRpm 算法待实现 */
 
 
 #endif	/* HALL_SPEED_FDBK_H */

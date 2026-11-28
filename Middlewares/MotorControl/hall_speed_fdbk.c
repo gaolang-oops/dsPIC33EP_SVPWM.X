@@ -22,6 +22,8 @@
  */
 
 #include "hall_speed_fdbk.h"
+#include "brad16.h"
+#include "motor_params.h"   /* MOTOR_POLE_PAIRS / MOTOR_MAX_MECH_RPM */
 #include "mc_services.h"
 #include "MC_Fault.h"
 #include "../../user_manager.h"
@@ -48,36 +50,17 @@
 /* ---- 转子电角度表（brad16：0~65535 ⇔ 0~360°） ----
  * 表项含义：进入该 Hall 状态的瞬间，转子所处的电角度（扇区进入沿）。
  *
+ * 度数属电机参数（霍尔安装/接线），定义于 motor_params.h 的
+ * MOTOR_HALL_ANGLE_FWD_INIT / MOTOR_HALL_ANGLE_REV_INIT；此处只负责实例化，
+ * 非法态 0/7 注入本模块的哨兵 HALL_ANGLE_INVALID。
  * Hall 组合值 bit2=U(IC1) bit1=V(IC2) bit0=W(IC3)。
  * 正转: 5[210°] -> 4[270°] -> 6[330°] -> 2[30°] -> 3[90°] -> 1[150°]
  * 反转: 1[210°] -> 3[150°] -> 2[90°] -> 6[30°] -> 4[330°] -> 5[270°]
-
- * 0/7 为非法 Hall 态，填 HALL_ANGLE_INVALID。
  */
-#define HALL_ANGLE_DEG(d)  ((uint16_t)(((uint32_t)(d) * 65536u + 180u) / 360u))
-#define HALL_ANGLE_60      10923u   /* 60°(brad16)，相邻 Hall 扇区的角度差 */
+#define HALL_ANGLE_60      BRAD16_DEG(60)   /* 60°(brad16)，相邻 Hall 扇区的角度差 */
 
-static const uint16_t s_hall_angle_fwd[8] = {
-    [0] = HALL_ANGLE_INVALID,
-    [1] = HALL_ANGLE_DEG(150),
-    [2] = HALL_ANGLE_DEG(30),
-    [3] = HALL_ANGLE_DEG(90),
-    [4] = HALL_ANGLE_DEG(270),
-    [5] = HALL_ANGLE_DEG(210),
-    [6] = HALL_ANGLE_DEG(330),
-    [7] = HALL_ANGLE_INVALID,
-};
-
-static const uint16_t s_hall_angle_rev[8] = {
-    [0] = HALL_ANGLE_INVALID,
-    [1] = HALL_ANGLE_DEG(210),
-    [2] = HALL_ANGLE_DEG(90),
-    [3] = HALL_ANGLE_DEG(150),
-    [4] = HALL_ANGLE_DEG(330),
-    [5] = HALL_ANGLE_DEG(270),
-    [6] = HALL_ANGLE_DEG(30),
-    [7] = HALL_ANGLE_INVALID,
-};
+static const uint16_t s_hall_angle_fwd[8] = MOTOR_HALL_ANGLE_FWD_INIT(HALL_ANGLE_INVALID);
+static const uint16_t s_hall_angle_rev[8] = MOTOR_HALL_ANGLE_REV_INIT(HALL_ANGLE_INVALID);
 
 /* ---- 霍尔非法状态确认参数(对齐 ST bSpeedErrorNumber 连续确认模式) ----
  * 去抖通过后仍为 000/111 视为一次"非法事件",连续 N 次才报 HALL_INVALID 故障。
@@ -149,12 +132,18 @@ static HALL_DtState_t s_dt;
 #define HALL_DT_MIN_TICKS       10u
 #define HALL_DT_MAX_TICKS       60000u
 
-/* 最高转速限幅：4000 rpm @ p=2。
- * dt_limit = 10*T3CLK/(rpm*p)
- *          = 2,734,375/(4000*2) = 341.8 -> 342 tick（向上取整）。
- * 342 tick ≈ 3997.6 rpm，保证钳位后不超过 4000 rpm。
- * 低于此值时把 dt_ticks 钳到 342，HALL_UpdateStep 的 step 也随之受限。 */
-#define HALL_DT_MAX_SPEED_TICKS 342u
+/* 最高转速限幅：dt 下限 = MOTOR_MAX_MECH_RPM 时的 60° 电角度间隔（编译期由参数表派生）。
+ *   每电周期 6 沿 -> 每沿 = 10/(rpm·p) 秒
+ *   dt_limit = 10 × Fcy / (T3PS × rpm × p)
+ *            = 10 × 70M / (256 × 4000 × 2) = 341.8 -> 向上取整 342 tick（≈3997.6 rpm）
+ *   必须向上取整：钳位是 dt 下限，取 341 会放到 4023 rpm。
+ * 依赖 motor_params.h（rpm、p）与 _XTAL_FREQ / HALL_T3_PRESCALER，任一改动自动跟随。
+ * (uint32_t) 强转：XC16 int 为 16 位，rpm × p 超 65535 时防溢出。
+ * 低于此值时把 dt_ticks 钳到该值，HALL_UpdateStep 的 step 也随之受限。 */
+#define HALL_DT_MAX_SPEED_TICKS  \
+    ((uint16_t)((10ULL * (_XTAL_FREQ / 2ULL) / HALL_T3_PRESCALER \
+                 + ((uint32_t)MOTOR_MAX_MECH_RPM * MOTOR_POLE_PAIRS) - 1u) \
+                / ((uint32_t)MOTOR_MAX_MECH_RPM * MOTOR_POLE_PAIRS)))
 
 /* 观察者回调：Hall 跳变去抖成功后上抛给 drive 层（反向控制，DIP） */
 static volatile HallEdgeCallback_t s_on_edge = NULL;
@@ -191,10 +180,11 @@ static bool HALL_UpdateInputState(void)
     {
         return false; /* 不稳定 -> 丢弃本次，保留上次值 */
     }
-    /* L0: BLDC 合法状态只有 6 个 (1~6)，000/111 非法。
-     * 去抖通过后仍为 0/7 说明三线确定卡死(供电丢失/断线),但 Hall 跳变瞬间
-     * 霍尔线可能有亚微秒毛刺产生短促 0/7,故连续 N 次确认才报故障。 */
-    if (s0 == 0x00 || s0 == 0x07)
+    /* L0: 非法态由角度表定义(120° 安装为 000/111,60° 安装为 010/101,
+     * 由 motor_params.h 的 MOTOR_HALL_ANGLE_FWD_INIT 决定),不在此硬编码。
+     * 去抖通过后仍非法说明三线确定卡死(供电丢失/断线),但 Hall 跳变瞬间
+     * 霍尔线可能有亚微秒毛刺产生短促非法态,故连续 N 次确认才报故障。 */
+    if (s_hall_angle_fwd[s0] == HALL_ANGLE_INVALID)
     {
         /* 递增与触发在 count 达 N 的同一拍发生;
          * 不能用 if-else——互斥分支会把触发推迟到第 N+1 拍(off-by-one)。
@@ -300,7 +290,7 @@ uint32_t HALL_GetStepK(void) {
 
 uint16_t HALL_GetSpeedRpm(void) {
     /* TODO: 速度计算待加速度环时实现。
-     * 算法: 基于相邻两次合法 Hall 边沿的 ms 时戳差 + 极对数 POLE_PAIR_NUM 换算 RPM。
+     * 算法: 基于相邻两次合法 Hall 边沿的 ms 时戳差 + 极对数 MOTOR_POLE_PAIRS 换算 RPM。
      * 注意低速场景(边沿间隔 > 测量窗)需回退为 0 或保持上次值,避免除零。 */
     return 0;
 }

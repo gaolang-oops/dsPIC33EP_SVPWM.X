@@ -35,6 +35,7 @@
 #include <stdbool.h>
 #include "mc_ramp.h"
 #include "MC_Fault.h"   /* Motor_Handle_t.fault 字段类型 */
+#include "motor_params.h"   /* 电机参数表：MOTOR_STARTUP_DUTY / MOTOR_STARTUP_MS 等 */
 
 /* ============ 驱动方式：SPWM 正弦调制（唯一驱动方式）============
  *   SPWM ↔ 中心对齐 PWM（CAM=1, PHASE=3500, TRGDIV=1:2）
@@ -51,11 +52,8 @@
 /* 自举电容预充电时长（计时职责归状态机，故宏定义于此）*/
 #define BOOTSTRAP_CHARGE_MS         50U
 
-/* SPWM 启动保持（READY→STARTUP）：固定低 duty 让转子加速、反电动势建立，
- * 时间到再进 RUNNING 按旋钮目标继续缓变。
- *   duty 500 / 3500 ≈ 14.3% 满量程 ≈ 3.4V 相电压。 */
-#define MOTOR_STARTUP_DUTY          500U
-#define MOTOR_STARTUP_MS            500U
+/* SPWM 启动保持（READY→STARTUP）的固定 duty / 时长属电机 + 负载参数，
+ * 已移至 motor_params.h：MOTOR_STARTUP_DUTY / MOTOR_STARTUP_MS。 */
 
 /* SPWM 调制中点（50% 共模零矢量，三相差压=0）：自举充电占空用（本层唯一直用点）。
  * spwm.c 侧同值同源宏为 HALF_OF_DUTY_FULLSCALE（调制基线 + 使能交接零矢量）。

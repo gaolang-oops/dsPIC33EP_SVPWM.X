@@ -11,6 +11,7 @@
  */
 
 #include "rotor_angle.h"
+#include "brad16.h"
 #include "hall_speed_fdbk.h"
 #include "../../user_manager.h"   /* SET_AND_SAVE_CPU_IPL / RESTORE_CPU_IPL */
 #include <stdbool.h>
@@ -35,8 +36,8 @@ typedef struct {
 
 static RotorAngle_t s_angle;
 
-/* 30° brad16 = 65536/12，静止时用扇区中点作为初始角 */
-#define ROTOR_ANGLE_SECTOR_HALF   5461u
+/* 30° brad16，静止时用扇区中点作为初始角 */
+#define ROTOR_ANGLE_SECTOR_HALF   BRAD16_DEG(30)
 
 /* 距上次 Hall 沿超过此时间视为停转，冻结角度 */
 #define ROTOR_ANGLE_TIMEOUT_MS    200u

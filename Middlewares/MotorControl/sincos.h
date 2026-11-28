@@ -40,6 +40,7 @@
 #define SINCOS_H
 
 #include <stdint.h>
+#include "brad16.h"     /* brad16 角度格式 + 度→brad16 换算（BRAD16_DEG） */
 
 #ifdef __cplusplus
 extern "C" {
