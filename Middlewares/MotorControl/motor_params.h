@@ -6,8 +6,8 @@
  * 收录：电机本体参数 + 与电机/负载强相关的启动参数。
  * 不收录：
  *   - 板级参数：PWM 频率、占空比满量程 MC_DUTY_FULLSCALE 等 -> mc_services.h / BSP
- *   - 控制策略：速度范围 MC_SPEED_MIN/MAX_UQ16、调制角超前 SPWM_ANGLE_LEAD_Q16、
- *               故障阈值 MC_OC_* -> 各自模块
+ *   - 控制策略：速度范围 MC_SPEED_MIN/MAX_UQ16、调制角超前
+ *               SPWM_FWD/REV_ANGLE_LEAD_*、故障阈值 MC_OC_* -> 各自模块
  *   - 派生量：如 HALL_DT_MAX_SPEED_TICKS -> 留在使用处，由本表 + 时钟参数编译期派生
  */
 

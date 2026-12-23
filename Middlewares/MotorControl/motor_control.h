@@ -33,6 +33,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "brad16.h"     /* BRAD16_DEG：度 → brad16，避免手算字面量 */
 #include "mc_ramp.h"
 #include "MC_Fault.h"   /* Motor_Handle_t.fault 字段类型 */
 #include "motor_params.h"   /* 电机参数表：MOTOR_STARTUP_DUTY / MOTOR_STARTUP_MS 等 */
@@ -69,11 +70,11 @@
  * 台架以同占空比下相电流最小、正反转速对称为准。
  * 两个 DEG 宏都是正的超前角幅值（整数度），范围 [0,180)：180° 的 brad16
  * 正好是 32768，转 int16_t 会变负，且 REV 取负会溢出。
- * 度数 → brad16：deg × 65536 / 360。 */
+ * 度数 → brad16 统一用 BRAD16_DEG()，不要手算字面量。 */
 #define SPWM_FWD_ANGLE_LEAD_DEG         90
-#define SPWM_FWD_ANGLE_LEAD_BRAD16      ((int16_t)(((uint32_t)SPWM_FWD_ANGLE_LEAD_DEG * 65536u) / 360u))
+#define SPWM_FWD_ANGLE_LEAD_BRAD16      ((int16_t)BRAD16_DEG(SPWM_FWD_ANGLE_LEAD_DEG))
 #define SPWM_REV_ANGLE_LEAD_DEG         100
-#define SPWM_REV_ANGLE_LEAD_BRAD16      ((int16_t)(((uint32_t)SPWM_REV_ANGLE_LEAD_DEG * 65536u) / 360u))
+#define SPWM_REV_ANGLE_LEAD_BRAD16      ((int16_t)BRAD16_DEG(SPWM_REV_ANGLE_LEAD_DEG))
 
 /* 编译期防呆：int16_t 只能表示 [0,180)° 的正超前角。
  * 180° 转 brad16 是 32768，已超出 int16_t 正数范围；REV 再取负就是溢出。 */
