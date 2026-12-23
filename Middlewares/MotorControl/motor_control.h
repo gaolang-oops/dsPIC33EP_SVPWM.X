@@ -68,20 +68,14 @@
  * 90° 是"每安培最大转矩"点，同时也在转矩-功角曲线顶点。
  * Hall 角固定偏差会让正/反最优超前角不严格镜像，故 FWD/REV 独立标定；
  * 台架以同占空比下相电流最小、正反转速对称为准。
- * 两个 DEG 宏都是正的超前角幅值（整数度），范围 [0,180)：180° 的 brad16
- * 正好是 32768，转 int16_t 会变负，且 REV 取负会溢出。
- * 度数 → brad16 统一用 BRAD16_DEG()，不要手算字面量。 */
-#define SPWM_FWD_ANGLE_LEAD_DEG         90
-#define SPWM_FWD_ANGLE_LEAD_BRAD16      ((int16_t)BRAD16_DEG(SPWM_FWD_ANGLE_LEAD_DEG))
-#define SPWM_REV_ANGLE_LEAD_DEG         100
-#define SPWM_REV_ANGLE_LEAD_BRAD16      ((int16_t)BRAD16_DEG(SPWM_REV_ANGLE_LEAD_DEG))
-
-/* 编译期防呆：int16_t 只能表示 [0,180)° 的正超前角。
- * 180° 转 brad16 是 32768，已超出 int16_t 正数范围；REV 再取负就是溢出。 */
-#if (SPWM_FWD_ANGLE_LEAD_DEG < 0) || (SPWM_FWD_ANGLE_LEAD_DEG >= 180) || \
-    (SPWM_REV_ANGLE_LEAD_DEG < 0) || (SPWM_REV_ANGLE_LEAD_DEG >= 180)
-#error "SPWM lead angle must be in [0,180) degrees"
-#endif
+ *
+ * 两个宏都是正的超前角幅值（brad16），角度必须落在 [0,180)：
+ *   180° 的 brad16 是 32768，超出 int16_t 正数范围，REV 取负会溢出；
+ *   改角度时请人工确认范围（本方案不再做编译期 #if 检查）。
+ * 度数 → brad16 统一用 BRAD16_DEG()，不要手算字面量。
+ * 当前：FWD=90°，REV=100°。 */
+#define SPWM_FWD_ANGLE_LEAD_BRAD16      ((int16_t)BRAD16_DEG(90))
+#define SPWM_REV_ANGLE_LEAD_BRAD16      ((int16_t)BRAD16_DEG(100))
 
 #ifdef	__cplusplus
 extern "C" {

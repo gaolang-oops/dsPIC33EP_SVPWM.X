@@ -115,10 +115,23 @@ static void Motor_PublishCtx(uint16_t mod_angle) {
  * 转子角 θr → SPWM 调制角 θmod
  *   FWD: θmod = θr + SPWM_FWD_ANGLE_LEAD_BRAD16
  *   REV: θmod = θr − SPWM_REV_ANGLE_LEAD_BRAD16
- * 两个 BRAD16 宏都是正的超前角幅值；REV 在角度域取负。
- * [0,180)° 范围由 motor_control.h 的编译期检查保证，避免 int16_t 取负溢出。
- * brad16 域直接加减，uint16 溢出即 360° 回卷；只取整数部分，
- * 分辨率 0.0055°，对 20kHz 调制足够（低 16 位小数不参与本次合成）。
+ *
+ * 为什么 REV 也能直接做加法：
+ *   两个宏都是正的幅值；REV 分支先把它取负，得到 int16_t 的 lead。
+ *   (uint16_t)lead 是补码表示，负值等价于 65536 − rev_lead；
+ *   brad16 的 uint16 加法溢出即 mod 65536（360° 回卷），所以
+ *     θr + (uint16_t)(-rev_lead)
+ *   等价于
+ *     (θr − rev_lead) mod 65536
+ *   不需要再写一个减法分支。
+ *   例：θr=10000, rev_lead=5000 -> lead=-5000
+ *       (uint16_t)lead=60536
+ *       10000 + 60536 = 70536 -> 回卷为 5000 = 10000 − 5000。
+ *
+ * 范围约束（改宏时必须人工确认）：
+ *   两个幅值都必须在 [0,180)°；180° 的 brad16 是 32768，超出 int16_t
+ *   正数范围，取负会溢出。当前 FWD=90°，REV=100°。
+ * brad16 域只取整数部分，分辨率 0.0055°，对 20kHz 调制足够。
  * 并发：RotorAngle_GetRotor16() 为 16 位单字读，原子。
  */
 uint16_t Motor_GetModAngle16(void) {
