@@ -61,6 +61,12 @@ static volatile MC_Fault_DriveOffHook_t s_drive_off_hook = NULL;
 static volatile MC_Fault_Snapshot_t      s_oc_snapshot;
 static volatile bool                     s_oc_snapshot_pending = false;
 
+/* ---- 控制现场上下文：motor 层 50µs 发布，跳闸时原样抓入快照 ----
+ * 写者=ADC ISR(Motor_Tick50us)，读者=ADC ISR(MC_OverCurrentCheck)，
+ * 同一中断内顺序执行，无并发；主循环只读拷贝后的 s_oc_snapshot。
+ * 故此处无需 volatile / 临界区。 */
+static MC_Fault_Ctx_t s_fault_ctx = {0};
+
 
 /* ---- 公共 API ---- */
 
@@ -69,12 +75,18 @@ void MC_Fault_Init(void)
     s_fault_flags = 0;
     s_ibus_filt = 0;
     s_oc_snapshot_pending = false;
+    s_fault_ctx = (MC_Fault_Ctx_t){0};
 
     /* 把过流阈值(mA)下发给 BSP，由其预计算 raw 比较值（含一次除法，仅启动期）。
      * 之后 ISR 热路径 MC_OC_Is* 仅做字面量比较，无运行时换算。 */
     MC_OC_Configure(OC_THRESHOLD_MA);
     /* 经接缝自注册到 50us tick */
     MC_RegisterTick50us(MC_OverCurrentCheck);
+}
+//此函数由其他模块调用。ctx是【故障模块关心的】现场实时参数。
+void MC_Fault_PublishContext(const MC_Fault_Ctx_t *ctx)
+{
+    s_fault_ctx = *ctx;
 }
 
 void MC_Fault_SetDriveOffHook(MC_Fault_DriveOffHook_t hook)
@@ -85,19 +97,24 @@ void MC_Fault_SetDriveOffHook(MC_Fault_DriveOffHook_t hook)
 bool MC_Fault_SnapshotTake(MC_Fault_Snapshot_t *out)
 {
     uint16_t ipl_saved;
-    bool pending;
 
-    /* 与 ADC ISR 内的快照写入互斥：短临界区只做一次结构体拷贝 */
-    SET_AND_SAVE_CPU_IPL(ipl_saved, 7);
-	/* ADC 50us ISR中会进行过流检测，如果过流会填充s_oc_snapshot，并置位 pending */
-    pending = s_oc_snapshot_pending;
-    if (pending) {
-        *out = s_oc_snapshot;
-        s_oc_snapshot_pending = false;
+    /* 无 pending 时直接返回，不进 IPL7 临界区。
+     * volatile bool 是单字节原子读；ISR 只置位、不清 pending。
+     * 若 ISR 在这个判断之后立刻置位，本次返回 false，下一次调用会取到，
+     * 不会丢快照。 */
+    if (!s_oc_snapshot_pending) {
+        return false;
     }
+
+    /* 有 pending 才与 ADC ISR 内的快照写入互斥：短临界区只做一次结构体拷贝。
+     * 临界区内 ADC ISR 被屏蔽，拷贝的一定是完整快照；ISR 若在进入临界区
+     * 之前又置位/覆盖，这里拷贝到的就是最新一份。 */
+    SET_AND_SAVE_CPU_IPL(ipl_saved, 7);
+    *out = s_oc_snapshot;
+    s_oc_snapshot_pending = false;
     RESTORE_CPU_IPL(ipl_saved);
 
-    return pending;
+    return true;
 }
 
 void MC_SetFault(MC_Fault_e f)
@@ -137,14 +154,24 @@ void MC_OverCurrentCheck(void)
      *    阈值 OC_THRESHOLD_MA 已在 Init 时经 MC_OC_Configure 下发预计算。
      *    相电流双向判定(Ia/Ib/Ic)，Ibus 单向上限判定。 */
     if (MC_OC_IsPhaseOver() || MC_OC_IsIbusOver()) {
-        int16_t ia, ib, ic, ibus;
+        bool first_trip = ((s_fault_flags & (uint16_t)MC_FAULT_OVER_CURRENT) == 0u);
 
-        /* ---- 过流现场快照：仅在本次 OVER_CURRENT 上升沿捕获 ----
-         * 必须发生在驱动失能钩子与 MC_SetFault 之前：
-         *   - 取到的是跳闸前的 state/duty/角度/电流；
-         *   - 锁存后每 50us 仍会重新判定，用上升沿条件避免反复覆盖。
-         * 阈值掩码从同一组 mA 值计算，只有跳闸时才做，热路径不变。 */
-        if ((s_fault_flags & (uint16_t)MC_FAULT_OVER_CURRENT) == 0u) {
+        /* L1 快保护：ADC ISR 内立即处置。
+         * 优先关驱动，尽量缩短过流持续时间；之后再抓现场/置故障。
+         * 抓现场放在关驱动之后是安全的：
+         *   - 三相/母线 ADC 数据已在 ISR 入口锁存，关驱动不会改变；
+         *   - s_fault_ctx 是上一拍正常输出的现场，也不受关驱动影响。
+         *
+         * ① 驱动失能钩子：由 Motor_Init 注入（内部即 Drive_Enable(false)），
+         *    清 SPWM 调制闸门，内部 PWM_AllOff 硬关 6 管。
+         * ② 快照：仅在 OVER_CURRENT 上升沿抓一次，避免锁存后每 50us 覆盖。
+         * ③ MC_SetFault：置标志，让状态机 FAULT 态接管后续（锁存/拒绝重启）。 */
+        if (s_drive_off_hook) {
+            s_drive_off_hook();
+        }
+
+        if (first_trip) {
+            int16_t ia, ib, ic, ibus;
             MC_Fault_Snapshot_t snap;
             uint16_t mask = 0u;
 
@@ -167,22 +194,13 @@ void MC_OverCurrentCheck(void)
             snap.ma_ic   = ic;
             snap.ma_ibus = ibus;
 
+            /* 附带"产生这组电流的那一拍"的控制现场（角度/占空/方向） */
+            snap.ctx = s_fault_ctx;
+
             s_oc_snapshot         = snap;
             s_oc_snapshot_pending = true;
         }
 
-        /* L1 快保护：ADC ISR 内立即处置（执行MC_OverCurrentCheck）。
-         * 过流场景下 MOS 电流可达几十~上百 A，1ms 足以烧穿，必须 μs 级响应。
-         *
-         * ① 驱动失能钩子：由 Motor_Init 注入（内部即 Drive_Enable(false)），
-         *    清 SPWM 调制闸门，内部 PWM_AllOff 硬关 6 管。
-         *    - 闸门清零阻止下一个 50µs 调制拍再开输出
-         *    - 与 ADC ISR 并发安全：最坏竞争写 Override 寄存器，
-         *      PWM_AllOff 是安全态，"最后写入者胜"对结果无影响（终态都是关断）。
-         * ② MC_SetFault：置标志，让状态机 FAULT 态接管后续（锁存/拒绝重启）。 */
-        if (s_drive_off_hook) {
-            s_drive_off_hook();
-        }
         MC_SetFault(MC_FAULT_OVER_CURRENT);
     }
 }
@@ -237,9 +255,8 @@ void MC_Fault_CheckOverload(void)
  * 无状态门控：STARTUP/RUNNING 带驱动旋转，READY 缓停后转子可能惰行，
  *         任何状态都可能出现非法霍尔，每拍无条件判定。
  * 采样语义：1ms 电平采样。确认事件若在下一拍前被合法读清零则不上报，
- *         只影响 sub-ms 毛刺；真卡死时 count 停在 N，每拍重发（见 hall 契约）。
- * 恢复语义：不锁存，每拍重判。清故障后若信号仍非法，1ms 内会重新置位
- *         （迁移前 ISR 内一次性置位，计数饱和后清故障会让该保护永久失效）。
+ *         只影响 sub-ms 毛刺；真卡死时 count 停在 N。
+ * 恢复语义：不锁存，每拍重判。清故障后若信号仍非法，1ms 内会重新置位。
  * 动作：仅 MC_SetFault;交状态机 FAULT 态接管(ms 级响应,信号卡死是慢过程)。
  */
 void MC_Fault_CheckHallInvalid(void)
@@ -255,7 +272,6 @@ void MC_Fault_CheckHallInvalid(void)
  * 调用契约：仅 MOTOR_STATE_RUNNING 时由调用点门控后调用（见 Motor_Tick）。
  *         其余状态 Hall 无边沿属正常；门控依据是状态机自己的状态，
  *         留在 Motor_Tick，避免 MC_Fault 反向依赖 motor_control。
- * 数据源：直接读 hall_speed_fdbk 的边沿时戳，调用方不再传参。
  * 动作：仅 MC_SetFault;交状态机 FAULT 态接管(ms 级响应,信号丢失是慢过程)。
  */
 void MC_Fault_CheckHallTimeout(void)

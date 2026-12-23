@@ -47,7 +47,7 @@ typedef struct {
     IndState_t  state;          /* 状态机当前状态 */
 } FaultInd_t;
 
-static FaultInd_t s_ctx = {.state = IND_FLASH_ON,};
+static FaultInd_t s_faultInd_ctx = {.state = IND_FLASH_ON,};
 
 /* 单 bit 故障 -> 闪烁次数 = 位号;bit0(OVER_TEMP) -> 0 次 = 常亮(IND_SOLID)。
  * 规则:闪 N 次 = bit N,常亮 = bit0 过温;工人可直觉推断,无需背表。
@@ -74,7 +74,7 @@ static uint16_t MOTOR_SECTION lowest_set_bit(uint16_t mask)
 }
 
 /* 取 after_bit 之上的下一个置位 bit(不含 after_bit 及其以下);无则 0 
- * 比如mask[fault]=0b0110，after_bit[s_ctx.current_bit]=0b0010
+ * 比如mask[fault]=0b0110，after_bit[s_faultInd_ctx.current_bit]=0b0010
  * lowclear=0b0010 | 0b0001=0b0011 可以看出,bit1及其以下全置1了
  * mask & (~lowclear)=0b0110&0b1100=0b0100 表示bit1及其以下已经处理了，全部清零
  * lowest_set_bit后，就是没有处理的位:bit2。
@@ -89,7 +89,7 @@ static uint16_t MOTOR_SECTION next_set_bit(uint16_t mask, uint16_t after_bit)
 void MOTOR_SECTION MCFaultIndicator_Init(void)
 {
     LED_Off(LED3);
-    s_ctx = (FaultInd_t){ .state = IND_FLASH_ON };
+    s_faultInd_ctx = (FaultInd_t){ .state = IND_FLASH_ON };
 }
 
 void MOTOR_SECTION MCFaultIndicator_Tick1ms(void)
@@ -99,84 +99,84 @@ void MOTOR_SECTION MCFaultIndicator_Tick1ms(void)
     /* ===== 无故障:LED3 熄灭 =====
      * 仅在 故障->无故障 跳变沿灭一次,避免每拍重复写 LAT。 */
     if (fault == 0u) {
-        if (s_ctx.was_fault) {
-            s_ctx.was_fault = false;
-			s_ctx.last_fault = 0u;   
-			/* 如果不执行s_ctx.last_fault = 0u;
-			 * 下次相同故障重新触发 不会进入re-init，则s_ctx.was_fault依旧为false,
-			 * 清理故障后，发现s_ctx.was_fault为 false，则不会执行LED_Off(LED3); */
+        if (s_faultInd_ctx.was_fault) {
+            s_faultInd_ctx.was_fault = false;
+			s_faultInd_ctx.last_fault = 0u;
+			/* 如果不执行s_faultInd_ctx.last_fault = 0u;
+			 * 下次相同故障重新触发 不会进入re-init，则s_faultInd_ctx.was_fault依旧为false,
+			 * 清理故障后，发现s_faultInd_ctx.was_fault为 false，则不会执行LED_Off(LED3); */
             LED_Off(LED3);
         }
         return;
     }
 
     /* ===== 故障模式:故障集变化 -> 从最低位重扫 ===== */
-    if (fault != s_ctx.last_fault) {
-        s_ctx.was_fault   = true;
-        s_ctx.last_fault  = fault;
+    if (fault != s_faultInd_ctx.last_fault) {
+        s_faultInd_ctx.was_fault   = true;
+        s_faultInd_ctx.last_fault  = fault;
 		//lowest_set_bit:比如0b0110, & 0b1001+1 = 0b0110&0b1010=0b0010
-        s_ctx.current_bit = lowest_set_bit(fault);
+        s_faultInd_ctx.current_bit = lowest_set_bit(fault);
 		//比如0b0100，bit2=1,count=2；0b0001，bit0=1,count=0(常亮)
-        s_ctx.flash_count = fault_to_flash_count(s_ctx.current_bit);
-        s_ctx.flash_done  = 0;
-        s_ctx.phase_ms    = 0;
-        s_ctx.state       = (s_ctx.flash_count != 0u) ? IND_FLASH_ON : IND_SOLID;
+        s_faultInd_ctx.flash_count = fault_to_flash_count(s_faultInd_ctx.current_bit);
+        s_faultInd_ctx.flash_done  = 0;
+        s_faultInd_ctx.phase_ms    = 0;
+        s_faultInd_ctx.state       = (s_faultInd_ctx.flash_count != 0u) ? IND_FLASH_ON : IND_SOLID;
         LED_On(LED3);
         return;   /* 本拍只切换,下拍起计时 */
     }
 
     /* ===== 驱动闪烁状态机 ===== */
-    s_ctx.phase_ms++;
-    switch (s_ctx.state) {
+    s_faultInd_ctx.phase_ms++;
+    switch (s_faultInd_ctx.state) {
         case IND_FLASH_ON:
-            if (s_ctx.phase_ms >= IND_FLASH_ON_MS) {
-                s_ctx.phase_ms = 0;
+            if (s_faultInd_ctx.phase_ms >= IND_FLASH_ON_MS) {
+                s_faultInd_ctx.phase_ms = 0;
                 LED_Off(LED3);
-                s_ctx.state = IND_FLASH_OFF;
+                s_faultInd_ctx.state = IND_FLASH_OFF;
             }
             break;
 
         case IND_FLASH_OFF:
-            if (s_ctx.phase_ms >= IND_FLASH_OFF_MS) {
-                s_ctx.phase_ms = 0;
-                s_ctx.flash_done++;
-                if (s_ctx.flash_done >= s_ctx.flash_count) {
-                    s_ctx.state = IND_SETTLE;   /* 本故障闪烁完毕,进沉降 */
+            if (s_faultInd_ctx.phase_ms >= IND_FLASH_OFF_MS) {
+                s_faultInd_ctx.phase_ms = 0;
+                s_faultInd_ctx.flash_done++;
+                if (s_faultInd_ctx.flash_done >= s_faultInd_ctx.flash_count) {
+                    s_faultInd_ctx.state = IND_SETTLE;   /* 本故障闪烁完毕,进沉降 */
                 } else {
                     LED_On(LED3);
-                    s_ctx.state = IND_FLASH_ON; /* 组内下一次闪烁 */
+                    s_faultInd_ctx.state = IND_FLASH_ON; /* 组内下一次闪烁 */
                 }
             }
             break;
 
         case IND_SOLID:
-            if (s_ctx.phase_ms >= IND_SOLID_ON_MS) {
-                s_ctx.phase_ms = 0;
+            if (s_faultInd_ctx.phase_ms >= IND_SOLID_ON_MS) {
+                s_faultInd_ctx.phase_ms = 0;
                 /* 常亮槽(bit0)结束:仅 bit0 一项故障则清零重计时持续常亮;
                  * 还有其他故障则灭灯进沉降,由 SETTLE 推进到下一故障位 */
-                if (next_set_bit(s_ctx.last_fault, s_ctx.current_bit) != 0u) {
+                if (next_set_bit(s_faultInd_ctx.last_fault, s_faultInd_ctx.current_bit) != 0u) {
                     LED_Off(LED3);
-                    s_ctx.state = IND_SETTLE;
+                    s_faultInd_ctx.state = IND_SETTLE;
                 }
             }
             break;
 
         case IND_SETTLE:
-            if (s_ctx.phase_ms >= IND_SETTLE_MS) {
-                s_ctx.phase_ms = 0;
+            if (s_faultInd_ctx.phase_ms >= IND_SETTLE_MS) {
+                s_faultInd_ctx.phase_ms = 0;
                 /* 推进到下一置位故障位;末位则回绕到最低位 */
-                uint16_t nxt = next_set_bit(s_ctx.last_fault, s_ctx.current_bit);
+                uint16_t nxt = next_set_bit(s_faultInd_ctx.last_fault, s_faultInd_ctx.current_bit);
 				//如果nxt等于0，就重新开始
-                s_ctx.current_bit = (nxt != 0u) ? nxt : lowest_set_bit(s_ctx.last_fault);
-                s_ctx.flash_count = fault_to_flash_count(s_ctx.current_bit);
-                s_ctx.flash_done  = 0;
+                s_faultInd_ctx.current_bit = (nxt != 0u) ? nxt : lowest_set_bit(s_faultInd_ctx.last_fault);
+                s_faultInd_ctx.flash_count = fault_to_flash_count(s_faultInd_ctx.current_bit);
+                s_faultInd_ctx.flash_done  = 0;
                 LED_On(LED3);
-                s_ctx.state = (s_ctx.flash_count != 0u) ? IND_FLASH_ON : IND_SOLID;
+                s_faultInd_ctx.state = (s_faultInd_ctx.flash_count != 0u) ? IND_FLASH_ON : IND_SOLID;
             }
             break;
 
         default:
-            s_ctx.state = IND_FLASH_ON;
+            s_faultInd_ctx.state = IND_FLASH_ON;
             break;
     }
 }

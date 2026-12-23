@@ -46,13 +46,39 @@ typedef enum {
 
 } MC_Fault_e;
 
+/* ---- 控制现场上下文（motor 层发布，过流快照随身携带） ----
+ * 分层约定：MC_Fault 不认识 motor_control 的枚举/静态变量，只保存一组
+ * 中性数值字段；字段语义由发布方(motor_control)与打印方(main.c)约定。
+ * 发布点：Motor_Tick50us 末尾（即"本拍输出"完成之后），50µs 一次。
+ *   过流判定在同一个 ADC ISR 里先于 Motor_Tick50us 执行，因此快照拿到的是
+ *   "产生当前这组电流的那一拍输出"所对应的现场，时间上正好对齐。
+ * 并发：写者=ADC ISR；读者=同一 ADC ISR 内的 MC_OverCurrentCheck（顺序执行，
+ *   无抢占），拷贝进 s_oc_snapshot 后由主循环在 IPL7 临界区内读取。
+ */
+typedef struct {
+    uint8_t  state;          /* Motor_State_e 数值 */
+    uint8_t  dir;            /* 期望方向 (HALL_Dir_e) */
+    uint8_t  active_dir;     /* 观测器参考方向 (HALL_Dir_e) */
+    uint8_t  hall;           /* Hall 状态 1~6 */
+    uint8_t  meas_dir;       /* 实测方向 (HALL_Dir_e) */
+    uint16_t target_duty;    /* 目标占空幅值 */
+    uint16_t current_duty;   /* 当前占空幅值 */
+    uint16_t rotor_angle16;  /* θr (brad16) */
+    uint16_t mod_angle16;    /* θmod = θr ± 90° (brad16) */
+    uint16_t edge_age_ms;    /* 距上次 Hall 沿 ms */
+    uint16_t dt_ticks;       /* 60° 间隔 (T3CLK tick) */
+    int32_t  step_q16;       /* 每 PWM 角增量 (16.16，含方向符号) */
+} MC_Fault_Ctx_t;
+
+/* 发布控制现场（50µs ISR 内调用，约 30 字节结构体拷贝）。 */
+void MC_Fault_PublishContext(const MC_Fault_Ctx_t *ctx);
+
 /* ---- 过流现场快照（只读） ----
  * 捕获点: MC_OverCurrentCheck() 内、驱动失能钩子与 MC_SetFault() 之前，
  *         保证电流/raw 是"跳闸前"的值。
  * 打印点: 主循环 Tier-3 (main.c 500ms 分支)，经 MC_Fault_SnapshotTake() 取一次。
  * 重新武装: 故障被清除后，下一次 OVER_CURRENT 上升沿重新捕获并覆盖旧快照。
- * 保留字段只够定位"哪一路、多大电流"：
- *   tick_ms + over_mask + 三相/母线 mA 与 raw。
+ * 字段：tick_ms + over_mask + 三相/母线 mA 与 raw + 跳闸前最后一拍的控制现场。
  */
 typedef struct {
     /* —— OC 触发瞬间，ADC ISR 内捕获 —— */
@@ -60,6 +86,7 @@ typedef struct {
     uint16_t over_mask;      /* bit0=Ia bit1=Ib bit2=Ic bit3=Ibus */
     uint16_t raw_ia, raw_ib, raw_ic, raw_ibus;
     int16_t  ma_ia, ma_ib, ma_ic, ma_ibus;
+    MC_Fault_Ctx_t ctx;      /* 跳闸前最后一拍的控制现场 */
 } MC_Fault_Snapshot_t;
 
 /* 模块初始化：清标志（冷启动干净态）+ 经 mc_services 注册 50us 过流回调。

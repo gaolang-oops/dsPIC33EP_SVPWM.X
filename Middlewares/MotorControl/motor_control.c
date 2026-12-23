@@ -39,7 +39,7 @@ static HALL_Dir_e  s_direction = HALL_DIR_FWD;   /* 期望方向（启动命令�
 static Motor_Handle_t s_motor_handle;            /* 统一句柄（快照聚合）*/
 
 /* 输出门面（模式分发） */
-static void Drive_Output(void);
+static void Drive_Output(uint16_t mod_angle);
 
 /* 旋钮门限（UQ0.16），启动/运行构成 2% 回差，避免边界来回启停。
  * SPWM：12% 启动 / 10% 停止（实测 9% 转不动）。
@@ -65,31 +65,67 @@ static void Motor_SeedRotorSpeed(void) {
 }
 
 /* 50µs ADC tick：转子角观测 + 调制输出。
- * 观测（Hall 重同步 / 16.16 积分 / 超时冻结）已收敛到 rotor_angle 模块；
- * 本函数只负责同一节拍触发输出。
+ * 观测（Hall 重同步 / 16.16 积分 / 超时冻结）已收敛到 rotor_angle 模块。
+ * 正常拍：输出 PWM 并发布本拍现场；故障拍：输出和发布都跳过，
+ * s_fault_ctx 冻结在最后一次正常输出，供过流快照使用。
+ * 调制角 θmod 每拍只算一次，Drive_Output 与故障现场共用，避免重复读取。
  * 故障闸门在本层判断，使能闸门由 SPWM_Output 内部自查。 */
+static void Motor_PublishCtx(uint16_t mod_angle);
+
 static void Motor_Tick50us(void) {
+    uint16_t mod_angle;
+
     RotorAngle_Tick50us();
+    mod_angle = Motor_GetModAngle16();
 
     if (!MC_HasAnyFault()) {
-        Drive_Output();
+        /* 第 N 拍正常：输出第 N 拍 PWM，并记录本拍现场 */
+        Drive_Output(mod_angle);
+        Motor_PublishCtx(mod_angle);
     }
+
+    /* 第 N+1 拍若过流：MC_OverCurrentCheck 已在 Motor_Tick50us 之前执行，
+     * 并抓走 s_fault_ctx（第 N 拍现场）；本拍故障闸门不输出也不发布，
+     * 现场保持第 N 拍，正好对应产生这组电流的那一拍输出。
+     */
+}
+
+/* 控制现场发布（Tier-1，50µs）：只在正常输出拍调用，交给 MC_Fault 随身携带。
+ */
+static void Motor_PublishCtx(uint16_t mod_angle) {
+    MC_Fault_Ctx_t c;
+
+    c.state         = (uint8_t)s_motor_state;
+    c.dir           = (uint8_t)s_direction;
+    c.active_dir    = (uint8_t)HALL_GetDirection();
+    c.hall          = HALL_GetHallStatus();
+    c.meas_dir      = (uint8_t)HALL_GetMeasuredDirection();
+    c.target_duty   = MC_Ramp_GetHandle()->target_duty;
+    c.current_duty  = MC_Ramp_GetCurrentDuty();
+    c.rotor_angle16 = RotorAngle_GetRotor16();
+    c.mod_angle16   = mod_angle;
+    c.edge_age_ms   = HALL_MsSinceLastEdge();
+    c.dt_ticks      = HALL_GetEdgeDtTicks();
+    c.step_q16      = HALL_GetThetaStep();
+	//将电机现场同步到故障模块
+    MC_Fault_PublishContext(&c);
 }
 
 /*
  * 转子角 θr → SPWM 调制角 θmod
- *   FWD: θmod = θr + 90°（电压矢量落 q 轴，最大转矩）
- *   REV: θmod = θr − 90°（角增量已按参考方向取负，超前同样取负）
+ *   FWD: θmod = θr + SPWM_FWD_ANGLE_LEAD_BRAD16
+ *   REV: θmod = θr − SPWM_REV_ANGLE_LEAD_BRAD16
+ * 两个 BRAD16 宏都是正的超前角幅值；REV 在角度域取负。
+ * [0,180)° 范围由 motor_control.h 的编译期检查保证，避免 int16_t 取负溢出。
  * brad16 域直接加减，uint16 溢出即 360° 回卷；只取整数部分，
  * 分辨率 0.0055°，对 20kHz 调制足够（低 16 位小数不参与本次合成）。
  * 并发：RotorAngle_GetRotor16() 为 16 位单字读，原子。
  */
 uint16_t Motor_GetModAngle16(void) {
-    int16_t lead = SPWM_ANGLE_LEAD_Q16;
+    const int16_t lead = (HALL_GetDirection() == HALL_DIR_REV)
+                       ? (int16_t)(-SPWM_REV_ANGLE_LEAD_BRAD16)
+                       : SPWM_FWD_ANGLE_LEAD_BRAD16;
 
-    if (HALL_GetDirection() == HALL_DIR_REV) {
-        lead = (int16_t)(-lead);
-    }
     return (uint16_t)(RotorAngle_GetRotor16() + (uint16_t)lead);
 }
 
@@ -119,9 +155,10 @@ static void Motor_DriveOffHook(void) {
 /* ============ 驱动算法统一输出门面 ============
  * mc_ramp 只维护 current_duty 参考，不碰硬件；
  * SPWM：Motor_Tick50us（50µs）→ θmod + 幅值 → 三相正弦独立写 PDC。
+ * mod_angle 由调用方本拍算好传入，避免重复调用 Motor_GetModAngle16()。
  */
-static void Drive_Output(void) {
-    SPWM_Output(Motor_GetModAngle16(), MC_Ramp_GetCurrentDuty());
+static void Drive_Output(uint16_t mod_angle) {
+    SPWM_Output(mod_angle, MC_Ramp_GetCurrentDuty());
 }
 
 /* BSP init 段之后、中断 GlobalEnable 之前完成Motor_Init */
@@ -359,5 +396,7 @@ Motor_Handle_t* Motor_GetHandle(void) {
     s_motor_handle.last_edge_age_ms = HALL_MsSinceLastEdge();
     s_motor_handle.rotor_angle16    = RotorAngle_GetRotor16();
     s_motor_handle.mod_angle16      = Motor_GetModAngle16();
+    s_motor_handle.hall_dt_ticks    = HALL_GetEdgeDtTicks();
+    s_motor_handle.hall_step_q16    = HALL_GetThetaStep();
     return &s_motor_handle;
 }

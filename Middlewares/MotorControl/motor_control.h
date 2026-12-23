@@ -61,10 +61,26 @@
 #define SPWM_DUTY_MID               (MC_DUTY_FULLSCALE >> 1)
 #define BOOTSTRAP_CHARGE_DUTY       SPWM_DUTY_MID
 
-/* SPWM 调制角超前量（电角度，brad16）：电压矢量落 q 轴，最大转矩。
- *   θmod = θr + 90°（FWD） / θr − 90°（REV）
- * 90° = 65536/4 = 0x4000。 */
-#define SPWM_ANGLE_LEAD_Q16         ((int16_t)0x4000)
+/* SPWM 调制角超前量（电角度，brad16）：电压矢量落 q 轴附近，最大转矩。
+ *   FWD: θmod = θr + SPWM_FWD_ANGLE_LEAD_BRAD16
+ *   REV: θmod = θr − SPWM_REV_ANGLE_LEAD_BRAD16
+ * 90° 是"每安培最大转矩"点，同时也在转矩-功角曲线顶点。
+ * Hall 角固定偏差会让正/反最优超前角不严格镜像，故 FWD/REV 独立标定；
+ * 台架以同占空比下相电流最小、正反转速对称为准。
+ * 两个 DEG 宏都是正的超前角幅值（整数度），范围 [0,180)：180° 的 brad16
+ * 正好是 32768，转 int16_t 会变负，且 REV 取负会溢出。
+ * 度数 → brad16：deg × 65536 / 360。 */
+#define SPWM_FWD_ANGLE_LEAD_DEG         90
+#define SPWM_FWD_ANGLE_LEAD_BRAD16      ((int16_t)(((uint32_t)SPWM_FWD_ANGLE_LEAD_DEG * 65536u) / 360u))
+#define SPWM_REV_ANGLE_LEAD_DEG         100
+#define SPWM_REV_ANGLE_LEAD_BRAD16      ((int16_t)(((uint32_t)SPWM_REV_ANGLE_LEAD_DEG * 65536u) / 360u))
+
+/* 编译期防呆：int16_t 只能表示 [0,180)° 的正超前角。
+ * 180° 转 brad16 是 32768，已超出 int16_t 正数范围；REV 再取负就是溢出。 */
+#if (SPWM_FWD_ANGLE_LEAD_DEG < 0) || (SPWM_FWD_ANGLE_LEAD_DEG >= 180) || \
+    (SPWM_REV_ANGLE_LEAD_DEG < 0) || (SPWM_REV_ANGLE_LEAD_DEG >= 180)
+#error "SPWM lead angle must be in [0,180) degrees"
+#endif
 
 #ifdef	__cplusplus
 extern "C" {
@@ -134,6 +150,8 @@ typedef struct {
     uint16_t       last_edge_age_ms; /* 距上次 Hall 边沿 ms（堵转观测） */
     uint16_t       rotor_angle16;    /* 连续电气角（brad16） */
     uint16_t       mod_angle16;      /* 合成后的调制角（brad16） */
+    uint16_t       hall_dt_ticks;    /* 60° Hall 间隔（T3CLK tick，0=未建立） */
+    int32_t        hall_step_q16;    /* 每 PWM 角增量（16.16，含方向符号） */
 } Motor_Handle_t;
 
 void Motor_Init(void);                 // 单一入口，内部包装全部 motor 层子模块初始化

@@ -32,25 +32,25 @@ typedef struct {
     uint16_t lastByteMs;                        /* 上一字节时间戳（帧间超时用） */
 } UartLframe_Ctx_t;
 
-static UartLframe_Ctx_t s_ctx;
+static UartLframe_Ctx_t s_uart_ctx;
 
 /**
  * @brief 协议初始化：复位状态机，默认不注册回调
  */
 void UART_SECTION UartLframe_Init(void) {
-    s_ctx.state      = STATE_IDLE;
-    s_ctx.rxIndex    = 0;
-    s_ctx.dataLen    = 0;
-    s_ctx.rxSum      = 0;
-    s_ctx.rxCallback = NULL;
-    s_ctx.lastByteMs = BSP_Timer_NowMs();
+    s_uart_ctx.state      = STATE_IDLE;
+    s_uart_ctx.rxIndex    = 0;
+    s_uart_ctx.dataLen    = 0;
+    s_uart_ctx.rxSum      = 0;
+    s_uart_ctx.rxCallback = NULL;
+    s_uart_ctx.lastByteMs = BSP_Timer_NowMs();
 }
 
 /**
  * @brief 注册接收回调
  */
 void UART_SECTION UartLframe_RegisterCallback(UartLframe_RxCallback_t cb) {
-    s_ctx.rxCallback = cb;
+    s_uart_ctx.rxCallback = cb;
 }
 
 /**
@@ -98,19 +98,19 @@ bool UART_SECTION UartLframe_Send(const uint8_t *data, uint8_t len)
  * @param byte 接收到的字节
  */
 static void UART_SECTION UartLframe_ParseByte(uint8_t byte) {
-    s_ctx.lastByteMs = BSP_Timer_NowMs();
+    s_uart_ctx.lastByteMs = BSP_Timer_NowMs();
 
-    switch (s_ctx.state)
+    switch (s_uart_ctx.state)
     {
     /* 空闲：等待帧头1 */
     case STATE_IDLE:
         if (byte == UARTLFRAME_HEAD1)
         {
-            s_ctx.rxBuffer[0] = byte;
-            s_ctx.rxIndex     = 1;
-            s_ctx.dataLen     = 0;
-            s_ctx.rxSum       = byte;           /* 新帧累加和起步 */
-            s_ctx.state       = STATE_HEAD1;
+            s_uart_ctx.rxBuffer[0] = byte;
+            s_uart_ctx.rxIndex     = 1;
+            s_uart_ctx.dataLen     = 0;
+            s_uart_ctx.rxSum       = byte;           /* 新帧累加和起步 */
+            s_uart_ctx.state       = STATE_HEAD1;
         }
         break;
 
@@ -118,10 +118,10 @@ static void UART_SECTION UartLframe_ParseByte(uint8_t byte) {
     case STATE_HEAD1:
         if (byte == UARTLFRAME_HEAD2)
         {
-            s_ctx.rxBuffer[1] = byte;
-            s_ctx.rxIndex     = 2;
-            s_ctx.rxSum      += byte;
-            s_ctx.state       = STATE_LEN;
+            s_uart_ctx.rxBuffer[1] = byte;
+            s_uart_ctx.rxIndex     = 2;
+            s_uart_ctx.rxSum      += byte;
+            s_uart_ctx.state       = STATE_LEN;
         }
         else if (byte == UARTLFRAME_HEAD1)
         {
@@ -131,60 +131,60 @@ static void UART_SECTION UartLframe_ParseByte(uint8_t byte) {
         }
         else
         {
-            s_ctx.state = STATE_IDLE;
+            s_uart_ctx.state = STATE_IDLE;
         }
         break;
 
     /* 接收长度域 */
     case STATE_LEN:
-        s_ctx.rxBuffer[2] = byte;
-        s_ctx.dataLen     = byte;
-        s_ctx.rxIndex     = 3;
-        s_ctx.rxSum      += byte;
-        if (s_ctx.dataLen >= 1U && s_ctx.dataLen <= UARTLFRAME_DATA_MAX)
+        s_uart_ctx.rxBuffer[2] = byte;
+        s_uart_ctx.dataLen     = byte;
+        s_uart_ctx.rxIndex     = 3;
+        s_uart_ctx.rxSum      += byte;
+        if (s_uart_ctx.dataLen >= 1U && s_uart_ctx.dataLen <= UARTLFRAME_DATA_MAX)
         {
-            s_ctx.state = STATE_DATA;
+            s_uart_ctx.state = STATE_DATA;
         }
         else
         {
-            s_ctx.state = STATE_IDLE;           /* 非法长度 */
+            s_uart_ctx.state = STATE_IDLE;           /* 非法长度 */
         }
         break;
 
     /* 接收数据域 */
     case STATE_DATA:
-        s_ctx.rxBuffer[s_ctx.rxIndex++] = byte;
-        s_ctx.rxSum                    += byte;
-        if (s_ctx.rxIndex >= (uint8_t)(3U + s_ctx.dataLen))
+        s_uart_ctx.rxBuffer[s_uart_ctx.rxIndex++] = byte;
+        s_uart_ctx.rxSum                    += byte;
+        if (s_uart_ctx.rxIndex >= (uint8_t)(3U + s_uart_ctx.dataLen))
         {
-            s_ctx.state = STATE_CHECKSUM;
+            s_uart_ctx.state = STATE_CHECKSUM;
         }
-        else if (s_ctx.rxIndex >= (UARTLFRAME_FRAME_MAX - 1U))
+        else if (s_uart_ctx.rxIndex >= (UARTLFRAME_FRAME_MAX - 1U))
         {
             /* 防御性上界：FRAME_MAX[36]-1 为校验字节槽位，DATA 不得占用；
              * 理论上 LEN 已校验(<=32)，3+LEN<=35 不会触达 */
-            s_ctx.state = STATE_IDLE;
+            s_uart_ctx.state = STATE_IDLE;
         }
         break;
 
     /* 接收校验域 */
     case STATE_CHECKSUM:
     {
-        s_ctx.rxBuffer[s_ctx.rxIndex] = byte;
-        s_ctx.rxSum                  += byte;
-        if (s_ctx.rxSum == 0U)                   /* 整帧求和(含校验)应为0 */
+        s_uart_ctx.rxBuffer[s_uart_ctx.rxIndex] = byte;
+        s_uart_ctx.rxSum                  += byte;
+        if (s_uart_ctx.rxSum == 0U)                   /* 整帧求和(含校验)应为0 */
         {
-            if (s_ctx.rxCallback != NULL)
+            if (s_uart_ctx.rxCallback != NULL)
             {
-                s_ctx.rxCallback((const UartLFrame_t *)s_ctx.rxBuffer);
+                s_uart_ctx.rxCallback((const UartLFrame_t *)s_uart_ctx.rxBuffer);
             }
         }
-        s_ctx.state = STATE_IDLE;                /* 无论成功失败都复位 */
+        s_uart_ctx.state = STATE_IDLE;                /* 无论成功失败都复位 */
         break;
     }
 
     default:
-        s_ctx.state = STATE_IDLE;
+        s_uart_ctx.state = STATE_IDLE;
         break;
     }
 }
@@ -194,10 +194,10 @@ static void UART_SECTION UartLframe_ParseByte(uint8_t byte) {
  */
 void UART_SECTION UartLframe_Process(void) {
     /* 帧间超时：状态机停留中且超过阈值未收到下一字节则复位 */
-    if (s_ctx.state != STATE_IDLE &&
-        BSP_Timer_ElapsedMs(s_ctx.lastByteMs) >= UARTLFRAME_INTERBYTE_TIMEOUT_MS)
+    if (s_uart_ctx.state != STATE_IDLE &&
+        BSP_Timer_ElapsedMs(s_uart_ctx.lastByteMs) >= UARTLFRAME_INTERBYTE_TIMEOUT_MS)
     {
-        s_ctx.state = STATE_IDLE;
+        s_uart_ctx.state = STATE_IDLE;
     }
 
     /* 单轮限流：保护 Motor_Tick 时序，避免一次性抽干长突发 */

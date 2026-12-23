@@ -160,11 +160,29 @@ static void MAIN_SECTION SelfCheck_Report(void)
 }
 
 /*
- * Debug_Report 调试打印：采样数据(直接调 BSP/mc_services) + 电机统一句柄快照。
- * 每 500ms(Tier-3)调用一次，内部分频后才真正打印。
+ * Motor_Status_Report —— 电机状态快照（Tier-3，500ms 慢节拍内分频后约 5s 一次）
+ *
+ * 打印字段含义（按输出顺序）：
+ *   state : Motor_State_e 数值：0=STOPPED 1=FAULT 2=BOOTSTRAP 3=CHARGING
+ *           4=READY 5=STARTUP 6=RUNNING
+ *   dir   : 期望方向 s_direction（FWD/REV），不是 Hall 实测方向
+ *   fault : MC_Fault_e 位图：0x01 过温 / 0x02 过流 / 0x04 过压 / 0x08 欠压 /
+ *           0x10 过载 / 0x20 Hall 非法 / 0x40 Hall 丢失
+ *   hall  : Hall 原始组合 1~6 合法，0/7 非法
+ *   en    : SPWM 驱动闸门，1=使能，0=硬关断
+ *   duty  : target/current（先目标后实际），单位 PWM tick（满量程 3500；
+ *           SPWM 内部幅值上限 2940≈84%，target 超过时实际调制按 2940）
+ *   age   : 距上次合法 Hall 沿的毫秒数；用来观察堵转/信号丢失
+ *   angle : Hall 观测的转子电角度 θr（单位度）
+ *   mod   : 实际调制电角度 θmod = θr ± 超前角（单位度）
+ *   vbus  : 母线电压 mV，过/欠压保护的判定值
+ *
+ * 只读 Motor_GetHandle() 快照 + 一路 Vbus。电流、Hall 参考/实测方向、
+ * dt/step 等台架量不在这里打印，需要时看 Trace_Report()。
+ *
  * 仅允许主循环上下文调用，严禁 ISR 内调用（GetHandle 非原子快照）。
  */
-static void /*__attribute__((unused))*/ MAIN_SECTION Debug_Report(void)
+static void /*__attribute__((unused))*/ MAIN_SECTION Motor_Status_Report(void)
 {
 	static uint16_t s_cnt = 0;
 	if (++s_cnt < 10) {
@@ -174,68 +192,174 @@ static void /*__attribute__((unused))*/ MAIN_SECTION Debug_Report(void)
 	printf("\n============================================\n");
 	Motor_Handle_t *m = Motor_GetHandle();
 
-	/* 电机状态经统一句柄读取 */
-	printf("state=%d dir=%s act=%s fault=0x%X hall=%d en=%d duty=%u/%u age=%lums\n",
+	/* 电机状态经统一句柄读取：dir 为期望方向（不是 Hall 实测方向）。 */
+	printf("StateMachine=%d dir=%s fault=0x%X Drive_EN=%d duty=%u[%u] age=%lums\n",
 	       m->state, m->dir ? "REV" : "FWD",
-	       m->active_dir ? "REV" : "FWD",
-	       (uint16_t)m->fault, m->hall_status,
+	       (uint16_t)m->fault,
 	       (uint16_t)m->drive_en, m->target_duty, m->current_duty,
 	       (unsigned long)m->last_edge_age_ms);
-	/* 转子角：Hall 估计角 θr + 实际调制角 θmod（brad16） */
+	/* 转子电角度：θr = Hall 观测角，θmod = 实际调制角（打印单位：度） */
 	{
 		uint16_t rotor = m->rotor_angle16;
 		uint16_t mod   = m->mod_angle16;
 		uint16_t rotor_deg = (uint16_t)((((uint32_t)rotor * 360u) + 32768u) >> 16);
 		uint16_t mod_deg   = (uint16_t)((((uint32_t)mod * 360u) + 32768u) >> 16);
 
-		printf("angle=%u deg mod=%u deg (0x%04X/0x%04X)\n",
+		printf("angle=%uDeg mod=%uDeg vbus=%u mV\n",
 		       (unsigned)rotor_deg, (unsigned)mod_deg,
-		       (unsigned)rotor, (unsigned)mod);
+		       (unsigned)MC_GetVbusMv());
 	}
 
-	/* Hall 方向 / 扇区进入角 / 60° dt / 每 PWM 步进 */
-	{
-		HALL_Dir_e dir_ref  = HALL_GetDirection();
-		HALL_Dir_e dir_meas = HALL_GetMeasuredDirection();
-		uint16_t pos = HALL_GetHallRotorPosition();
-
-		if (pos == HALL_ANGLE_INVALID) {
-			printf("hall ref=%s meas=%s pos=INVALID\n",
-			       (dir_ref == HALL_DIR_FWD) ? "FWD" : "REV",
-			       (dir_meas == HALL_DIR_FWD) ? "FWD" : "REV");
-		} else {
-			uint16_t deg = (uint16_t)((((uint32_t)pos * 360u) + 32768u) >> 16);
-			printf("dir ref=%s meas=%s pos=%u deg (0x%04X)\n",
-			       (dir_ref == HALL_DIR_FWD) ? "FWD" : "REV",
-			       (dir_meas == HALL_DIR_FWD) ? "FWD" : "REV",
-			       (unsigned)deg, (unsigned)pos);
-		}
-	}
 	printf("============================================\n");
+}
+
+/* ---------------- 台架诊断跟踪 Trace_Report ----------------
+ * MOTOR_TRACE_EN=1：每 100ms 打一行；所有字段定宽，列位置固定，
+ * 纵向扫描时 Ia/Ib/Ic/ibus 不会左右跳，便于直接对比电流变化。
+ * 字段：t(ms) d=target/current(ticks) speed(rpm) Ia/Ib/Ic/ibus(mA)。
+ * printf 走 17B 发送环形缓冲，整行约阻塞 6~10ms；产品构建务必置 0。
+ * rpm 换算：p=2、T3CLK=273437.5Hz、相邻 Hall 沿 = 60° 电角度
+ *   rpm = 60 / (6 × dt×3.657µs) / 2 = 1367187 / dt_ticks
+ */
+#define MOTOR_TRACE_EN        1
+#define MOTOR_TRACE_PERIOD_MS 100u
+
+static void MAIN_SECTION Trace_Report(void)
+{
+#if MOTOR_TRACE_EN
+    static uint16_t s_ms = 0;
+    Motor_Handle_t *m;
+    uint16_t dt;
+    uint16_t rpm = 0;
+
+    if (++s_ms < MOTOR_TRACE_PERIOD_MS) {
+        return;
+    }
+    s_ms = 0;
+
+    m  = Motor_GetHandle();
+    dt = m->hall_dt_ticks;
+    if (dt != 0u) {
+        rpm = (uint16_t)__builtin_divud(1367187UL, dt);   /* p=2 / 20kHz / T3:256 */
+    }
+
+    /* 所有数值字段定宽；ibus 为母线电流。 */
+    printf("%5ums:[d:%4u/%4u] [speed=%4urpm] [Ia:%6dmA] [Ib:%6dmA] [Ic:%6dmA] [ibus:%5dmA]\n",
+           (unsigned)MC_GetTickMs(),
+           (unsigned)m->target_duty, (unsigned)m->current_duty, (unsigned)rpm,
+           (int)MC_GetCurrentIamA(), (int)MC_GetCurrentIbmA(),
+           (int)MC_GetCurrentIcmA(), (int)MC_GetCurrentIbusmA());
+#endif
+}
+
+/* 状态机枚举 → 打印名（供 Fault_Snapshot_PrintOnce 等诊断输出复用） */
+static const char* Motor_StateName(uint8_t state)
+{
+    switch (state) {
+        case MOTOR_STATE_STOPPED:   return "STOPPED";
+        case MOTOR_STATE_FAULT:     return "FAULT";
+        case MOTOR_STATE_BOOTSTRAP: return "BOOTSTRAP";
+        case MOTOR_STATE_CHARGING:  return "CHARGING";
+        case MOTOR_STATE_READY:     return "READY";
+        case MOTOR_STATE_STARTUP:   return "STARTUP";
+        case MOTOR_STATE_RUNNING:   return "RUNNING";
+        default:                    return "?";
+    }
+}
+
+/* HALL_Dir_e → 打印名；0=FORWARD，1=REVERSE */
+static const char* HallDirName(uint8_t dir)
+{
+    return (dir == (uint8_t)HALL_DIR_REV) ? "REVERSE" : "FORWARD";
 }
 
 /*
  * Fault_Snapshot_PrintOnce
- * 过流现场快照：跳闸后由主循环 500ms 分支打印一次。
- * ISR 只负责留现场(MC_Fault.c)，printf 放主循环，避免阻塞 50µs 保护链路。
- * 字段：tick/哪一路越限/三相与母线 mA 与 raw。
+ * 过流现场打印：故障锁存后由主循环 Tier-3 打印一次（ISR 只留现场）。
+ *
+ * [OC-SNAP] 跳闸瞬间的采样值：
+ *   t=.....ms          跳闸时刻（MC_GetTickMs）
+ *   mask=0x..          越限通道原始位图：bit0=Ia bit1=Ib bit2=Ic bit3=Ibus
+ *   over=..            位图解码后的通道名（Ia/Ib/Ic/Ibus，可能多个）
+ *   Ia/Ib/Ic           三相电流，单位 mA（只打印 mA，raw 不再打印）
+ *   Ibus               母线电流，单位 mA
+ *
+ * [OC-CTX] 产生这组电流的最后一拍控制现场（Motor_PublishCtx 发布）：
+ *   motor_state            状态机状态名：STOPPED/FAULT/BOOTSTRAP/CHARGING/READY/STARTUP/RUNNING
+ *   hall_state             Hall 原始组合 1~6（0/7 非法）
+ *   desired_direction      期望方向 s_direction：FORWARD/REVERSE
+ *   reference_direction    观测器参考方向 HALL_GetDirection()
+ *   measured_direction     Hall 实测方向 HALL_GetMeasuredDirection()
+ *   duty=a/b               目标/实际占空幅值（PWM tick，满量程 3500）
+ *   rotor_angle=..deg      转子电角度 θr（brad16 换算，保留 1 位小数）
+ *   modulation_angle=..deg 实际调制电角度 θmod = θr ± 超前角
+ *   hall_edge_age=..ms     距上次合法 Hall 沿的时间
+ *   hall_interval=..tick(..ms,60deg) 60° Hall 间隔（T3CLK tick，1 tick≈3.657µs）
+ *   speed=..rpm            由 hall_interval 换算的转速（p=2/20kHz：1367187/dt）
+ *   angle_step=..deg/PWM   每 PWM 周期的角度增量（由 16.16 brad16 换算）
  */
 static void MAIN_SECTION Fault_Snapshot_PrintOnce(void)
 {
     MC_Fault_Snapshot_t s;
+    uint16_t th10, mod10, rpm = 0;
+    uint32_t interval_10us;
+    int32_t  q, step_d10, step_whole, step_frac;
 
     if (!MC_Fault_SnapshotTake(&s)) {
         return;
     }
 
-    /* mask: 1=Ia 2=Ib 4=Ic 8=Ibus */
-    printf("[OC-SNAP] t=%ums mask=0x%X "
-           "Ia=%d/%u Ib=%d/%u Ic=%d/%u Ibus=%d/%u\n",
+    if (s.ctx.dt_ticks != 0u) {
+        rpm = (uint16_t)__builtin_divud(1367187UL, s.ctx.dt_ticks);
+    }
+
+    /* dt(tick) -> 0.01ms 单位：1 tick = 3.657us = 0.003657ms */
+    interval_10us = ((uint32_t)s.ctx.dt_ticks * 3657u + 5000u) / 10000u;
+
+    th10  = (uint16_t)((((uint32_t)s.ctx.rotor_angle16 * 3600u) + 32768u) >> 16);
+    mod10 = (uint16_t)((((uint32_t)s.ctx.mod_angle16   * 3600u) + 32768u) >> 16);
+
+    /* step Q16.16 brad16/PWM -> 0.1deg/PWM；先降 8 位再乘，避免 32 位溢出 */
+    q = s.ctx.step_q16 / 256;
+    step_d10   = (q * 3600 + ((q >= 0) ? 8388608 : -8388608)) / 16777216;
+    step_whole = step_d10 / 10;
+    step_frac  = step_d10 % 10;
+    if (step_frac < 0) {
+        step_frac = -step_frac;
+    }
+
+    /* mask 原始位图 + over 解码通道；电流只打印 mA，不加等宽空格（纸打印一次） */
+    printf("\n[OC-SNAP] t=%ums mask=0x%X over=%s%s%s%s "
+           "Ia=%dmA Ib=%dmA Ic=%dmA Ibus=%dmA\n",
            (unsigned)s.tick_ms, (unsigned)s.over_mask,
-           (int)s.ma_ia, (unsigned)s.raw_ia,
-           (int)s.ma_ib, (unsigned)s.raw_ib,
-           (int)s.ma_ic, (unsigned)s.raw_ic,
-           (int)s.ma_ibus, (unsigned)s.raw_ibus);
+           (s.over_mask & 0x01u) ? "Ia" : "",
+           (s.over_mask & 0x02u) ? " Ib" : "",
+           (s.over_mask & 0x04u) ? " Ic" : "",
+           (s.over_mask & 0x08u) ? " Ibus" : "",
+           (int)s.ma_ia, (int)s.ma_ib, (int)s.ma_ic, (int)s.ma_ibus);
+
+    printf("[OC-CTX ] motor_state=%s hall_state=%u\n",
+           Motor_StateName(s.ctx.state), (unsigned)s.ctx.hall);
+
+    printf("[OC-CTX ] desired_direction=%s reference_direction=%s "
+           "measured_direction=%s\n",
+           HallDirName(s.ctx.dir),
+           HallDirName(s.ctx.active_dir),
+           HallDirName(s.ctx.meas_dir));
+
+    printf("[OC-CTX ] duty=%u/%u(target/actual) rotor_angle=%u.%udeg "
+           "modulation_angle=%u.%udeg\n",
+           (unsigned)s.ctx.target_duty, (unsigned)s.ctx.current_duty,
+           (unsigned)(th10 / 10u), (unsigned)(th10 % 10u),
+           (unsigned)(mod10 / 10u), (unsigned)(mod10 % 10u));
+
+    printf("[OC-CTX ] hall_edge_age=%ums hall_interval=%utick(%u.%02ums,60deg) "
+           "speed=%urpm angle_step=%ld.%01lddeg/PWM\n\n",
+           (unsigned)s.ctx.edge_age_ms,
+           (unsigned)s.ctx.dt_ticks,
+           (unsigned)(interval_10us / 100u), (unsigned)(interval_10us % 100u),
+           (unsigned)rpm,
+           (long)step_whole, (long)step_frac);
 }
 
 int MAIN_SECTION main(void) {
@@ -292,6 +416,7 @@ int MAIN_SECTION main(void) {
             MCButton_Tick1ms();
             Motor_Tick();
             MCFaultIndicator_Tick1ms();   /* LED 心跳/故障闪烁 */
+            Trace_Report();               /* 台架诊断跟踪（MOTOR_TRACE_EN） */
         }
 
         /* ===== Tier-3 监控层(500ms 慢节拍) =====
@@ -303,7 +428,7 @@ int MAIN_SECTION main(void) {
             /* 过流现场：跳闸后打印一次（ISR 只留现场，printf 在主循环） */
             Fault_Snapshot_PrintOnce();
 
-            Debug_Report();
+            Motor_Status_Report();
         }
     }
 
